@@ -36,7 +36,7 @@ void handle_write(int sock, struct request *rq, kvstore_t *kv)
 {
     inc_write(); // see stats.c
 
-    int n, bytes = 0, len = atoi(rq->len);
+    int n = 0, bytes = 0, len = atoi(rq->len);
     char buf[len+1];
 
     for (void *ptr = buf, *max = ptr+len; ptr < max; ) {
