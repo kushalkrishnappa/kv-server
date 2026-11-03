@@ -2,7 +2,6 @@
 
 // Exercise 3: fix concurrency bugs by Monitor
 
-// FIXME:
 // These statistics should be implemented as a Monitor,
 // which keeps track of dbserver's status
 
@@ -12,44 +11,57 @@ int n_deletes = 0; // number of deletes
 int n_fails = 0;   // number of failed operations
 
 
-// TODO: define your synchronization variables here
-// (hint: don't forget to initialize them)
-
-/* your code here */
-
-
-// FIXME: implementation below is not thread-safe.
-// Fix this by implementing a Monitor.
+static pthread_mutex_t sm = PTHREAD_MUTEX_INITIALIZER;
 
 void inc_write() {
+    pthread_mutex_lock(&sm);
     n_writes++;
+    pthread_mutex_unlock(&sm);
 }
 
 void inc_read() {
+    pthread_mutex_lock(&sm);
     n_reads++;
+    pthread_mutex_unlock(&sm);
 }
 
 void inc_delete() {
+    pthread_mutex_lock(&sm);
     n_deletes++;
+    pthread_mutex_unlock(&sm);
 }
 
 void inc_fail() {
+    pthread_mutex_lock(&sm);
     n_fails++;
+    pthread_mutex_unlock(&sm);
 }
 
 
 int get_writes() {
-    return n_writes;
+    pthread_mutex_lock(&sm);
+    int v = n_writes;
+    pthread_mutex_unlock(&sm);
+    return v;
 }
 
 int get_reads() {
-    return n_reads;
+    pthread_mutex_lock(&sm);
+    int v = n_reads;
+    pthread_mutex_unlock(&sm);
+    return v;
 }
 
 int get_deletes() {
-    return n_deletes;
+    pthread_mutex_lock(&sm);
+    int v = n_deletes;
+    pthread_mutex_unlock(&sm);
+    return v;
 }
 
 int get_fails() {
-    return n_fails;
+    pthread_mutex_lock(&sm);
+    int v = n_fails;
+    pthread_mutex_unlock(&sm);
+    return v;
 }
