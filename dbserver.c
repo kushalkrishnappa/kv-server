@@ -138,7 +138,19 @@ int main(int argc, char **argv)
     //
     //  (hint: you only need to write a few lines of code here)
 
-    /* TODO: your code here */
+    pthread_t tid;
+    int ret = pthread_create(&tid, NULL, listen_thread, NULL);
+    if (ret != 0) {
+        fprintf(stderr, "can't create listener thread: %s\n", strerror(ret));
+        exit(1);
+    }
+    for (int i = 0; i < num_thread; i++) {
+        ret = pthread_create(&tid, NULL, worker, &args);
+        if (ret != 0) {
+            fprintf(stderr, "can't create worker thread: %s\n", strerror(ret));
+            exit(1);
+        }
+    }
 
 
 
