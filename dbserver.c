@@ -78,7 +78,7 @@ void *listen_thread(void *ignore)
     if (bind(listen_sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
         perror("can't bind"), exit(1);
     }
-    if (listen(listen_sock, 2) < 0) {
+    if (listen(listen_sock, 128) < 0) {
         perror("listen"), exit(1);
     }
 
