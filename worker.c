@@ -89,6 +89,7 @@ void handle_read(int sock, struct request *rq, kvstore_t *kv)
         trace(msg);
 
         resp_okay(sock, rq, size, ret);
+        free(ret);
     }
 }
 

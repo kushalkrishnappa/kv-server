@@ -2,9 +2,17 @@
 
 
 // Exercise 4: finish implementing kvstore
-// TODO: define your synchronization variables here
-// (hint: don't forget to initialize them)
+// one lock guards the whole store
+static pthread_mutex_t kv_lock = PTHREAD_MUTEX_INITIALIZER;
 
+// caller must hold kv_lock
+static int find(kvstore_t *kv, char *key) {
+    for (int i = 0; i < TABLE_MAX; i++) {
+        if (kv->keys[i].stat == 1 && strcmp(kv->keys[i].key, key) == 0)
+            return i;
+    }
+    return -1;
+}
 
 
 /* read a key from the key-value store.
@@ -14,10 +22,17 @@
  * NOTE: kv-store must be implemented as a monitor.
  */
 char* kv_read(kvstore_t *kv, char *key) {
-    /* TODO: your code here */
+    char *copy = NULL;
 
-    printf("[INFO] read key[%s]\n", key);
-    return NULL;
+    pthread_mutex_lock(&kv_lock);
+    int i = find(kv, key);
+    if (i >= 0) {
+        copy = malloc(strlen(kv->values[i]) + 1);
+        if (copy != NULL)
+            strcpy(copy, kv->values[i]);
+    }
+    pthread_mutex_unlock(&kv_lock);
+    return copy;
 }
 
 
@@ -40,10 +55,41 @@ char* kv_read(kvstore_t *kv, char *key) {
  */
 
 int kv_write(kvstore_t *kv, char *key, char *val) {
-    /* TODO: your code here */
+    int ret = 1;
 
-    printf("[INFO] write key[%s]=val[%s]\n", key, val);
-    return 0;
+    pthread_mutex_lock(&kv_lock);
+    // empty values are rejected
+    if (val[0] != '\0') {
+        int i = find(kv, key);
+        if (i < 0) {
+            for (int j = 0; j < TABLE_MAX; j++) {
+                if (kv->keys[j].stat == 0) {
+                    i = j;
+                    break;
+                }
+            }
+            if (i >= 0) {
+                char *copy = malloc(strlen(val) + 1);
+                if (copy != NULL) {
+                    strcpy(copy, val);
+                    snprintf(kv->keys[i].key, sizeof(kv->keys[i].key), "%s", key);
+                    kv->keys[i].stat = 1;
+                    kv->values[i] = copy;
+                    ret = 0;
+                }
+            }
+        } else {
+            char *copy = malloc(strlen(val) + 1);
+            if (copy != NULL) {
+                strcpy(copy, val);
+                free(kv->values[i]);
+                kv->values[i] = copy;
+                ret = 0;
+            }
+        }
+    }
+    pthread_mutex_unlock(&kv_lock);
+    return ret;
 }
 
 
@@ -55,16 +101,24 @@ int kv_write(kvstore_t *kv, char *key, char *val) {
  * NOTE: kv-store must be implemented as a monitor.
  */
 void kv_delete(kvstore_t *kv, char *key) {
-    /* TODO: your code here */
-
-    printf("[INFO] delete key[%s]\n", key);
+    pthread_mutex_lock(&kv_lock);
+    int i = find(kv, key);
+    if (i >= 0) {
+        free(kv->values[i]);
+        kv->values[i] = NULL;
+        kv->keys[i].stat = 0;
+    }
+    pthread_mutex_unlock(&kv_lock);
 }
 
 
 // print kv-store's contents to stdout
 // note: use any format that you like; this is mostly for debugging purpose
 void kv_dump(kvstore_t *kv) {
-    /* TODO: your code here */
-
-    printf("[INFO] dump key-value store\n");
+    pthread_mutex_lock(&kv_lock);
+    for (int i = 0; i < TABLE_MAX; i++) {
+        if (kv->keys[i].stat == 1)
+            printf("%s = \"%s\"\n", kv->keys[i].key, kv->values[i]);
+    }
+    pthread_mutex_unlock(&kv_lock);
 }
