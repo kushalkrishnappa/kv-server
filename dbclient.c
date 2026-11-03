@@ -258,6 +258,311 @@ void gen_randval(char *buf) {
     randstr(buf, len);
 }
 
+#define OPS 200
+#define KEYS_PER_THREAD 8
+#define HOT_KEYS 4
+#define VAL_BUF 4097
+
+static pthread_mutex_t fail_lock = PTHREAD_MUTEX_INITIALIZER;
+static int fail_count = 0;
+static pthread_barrier_t start_barrier;
+
+struct targ {
+    struct args *a;
+    int tid;
+    int nthreads;
+    unsigned int seed;
+    pthread_t th;
+};
+
+// record a failure; only the first few are printed
+static void fail(int tid, const char *fmt, ...)
+{
+    va_list ap;
+    pthread_mutex_lock(&fail_lock);
+    if (fail_count < 10) {
+        printf("FAIL (thread %d): ", tid);
+        va_start(ap, fmt);
+        vprintf(fmt, ap);
+        va_end(ap);
+        printf("\n");
+    }
+    fail_count++;
+    pthread_mutex_unlock(&fail_lock);
+}
+
+// thread-safe version of randstr (random() is not used in workers)
+static void randstr_r(unsigned int *seed, char *buf, int len)
+{
+    for (int i = 0; i < len; i++)
+        buf[i] = 'A' + (rand_r(seed) % 25);
+}
+
+// test-only get: quiet on miss, zeroed request, len = bytes actually received
+static void t_get(struct args *a, char *name, void *data, int *len_p, char *result)
+{
+    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0 || connect(sock, (struct sockaddr *)&a->addr, sizeof(a->addr)) < 0) {
+        fprintf(stderr, "can't connect: %s\n", strerror(errno));
+        exit(1);
+    }
+    struct request rq;
+    memset(&rq, 0, sizeof(rq));
+    snprintf(rq.name, sizeof(rq.name), "%s", name);
+    rq.op_status = 'R';
+    sprintf(rq.len, "%d", 0);
+    write(sock, &rq, sizeof(rq));
+    if (read(sock, &rq, sizeof(rq)) == sizeof(rq) && rq.op_status == 'K') {
+        int want = atoi(rq.len), got = 0, n;
+        char buf[want > 0 ? want : 1];
+
+        while (got < want && (n = read(sock, buf + got, want - got)) > 0)
+            got += n;
+        memcpy(data, buf, got);
+        *len_p = got;
+    }
+    *result = rq.op_status;
+    close(sock);
+}
+
+// run fn on n threads, each phase starting together at the barrier
+static void run_phase(struct args *a, int n, void *(*fn)(void *))
+{
+    struct targ *t = calloc(n, sizeof(*t));
+    assert(t != NULL);
+    pthread_barrier_init(&start_barrier, NULL, n);
+    for (int i = 0; i < n; i++) {
+        t[i].a = a;
+        t[i].tid = i;
+        t[i].nthreads = n;
+        t[i].seed = (unsigned int)random();
+        if (pthread_create(&t[i].th, NULL, fn, &t[i]) != 0) {
+            perror("pthread_create");
+            exit(1);
+        }
+    }
+    for (int i = 0; i < n; i++)
+        pthread_join(t[i].th, NULL);
+    pthread_barrier_destroy(&start_barrier);
+    free(t);
+}
+
+// phase 1: each thread owns private keys and checks against a local model
+static void *phase1_thread(void *arg)
+{
+    struct targ *t = arg;
+    char *model[KEYS_PER_THREAD] = {0};
+    int mlen[KEYS_PER_THREAD] = {0};
+    char key[32], val[VAL_BUF], got[VAL_BUF], result;
+    int len;
+
+    pthread_barrier_wait(&start_barrier);
+    for (int i = 0; i < OPS; i++) {
+        int j = rand_r(&t->seed) % KEYS_PER_THREAD;
+        int r = rand_r(&t->seed) % 100;
+        snprintf(key, sizeof(key), "p%d_%d", t->tid, j);
+
+        if (r < 50) {
+            len = 0;
+            result = 0;
+            t_get(t->a, key, got, &len, &result);
+            if (model[j] != NULL) {
+                if (result != 'K')
+                    fail(t->tid, "get %s: got %c, expected K", key, result);
+                else if (len != mlen[j] || memcmp(got, model[j], len) != 0)
+                    fail(t->tid, "get %s: value mismatch (len %d, expected %d)",
+                         key, len, mlen[j]);
+            } else if (result != 'X') {
+                fail(t->tid, "get %s: got %c, expected X (absent)", key, result);
+            }
+        } else if (r < 85) {
+            len = 1 + rand_r(&t->seed) % 4095;
+            randstr_r(&t->seed, val, len);
+            result = 0;
+            do_set(t->a, key, val, len, &result, 1);
+            if (result != 'K') {
+                fail(t->tid, "set %s: got %c, expected K", key, result);
+            } else {
+                free(model[j]);
+                model[j] = malloc(len);
+                assert(model[j] != NULL);
+                memcpy(model[j], val, len);
+                mlen[j] = len;
+            }
+        } else {
+            result = 0;
+            do_del(t->a, key, &result, 1);
+            if (result != 'K')
+                fail(t->tid, "del %s: got %c, expected K", key, result);
+            else {
+                free(model[j]);
+                model[j] = NULL;
+            }
+        }
+    }
+
+    for (int j = 0; j < KEYS_PER_THREAD; j++) {
+        snprintf(key, sizeof(key), "p%d_%d", t->tid, j);
+        do_del(t->a, key, NULL, 1);
+        free(model[j]);
+    }
+    return NULL;
+}
+
+// phase 2: all threads hammer shared keys; check values are self-consistent
+static void *phase2_thread(void *arg)
+{
+    struct targ *t = arg;
+    int *last_seen = malloc(HOT_KEYS * t->nthreads * sizeof(int));
+    int seq[HOT_KEYS] = {0};
+    char key[32], val[VAL_BUF], got[VAL_BUF], payload[VAL_BUF], result;
+    int len;
+
+    assert(last_seen != NULL);
+    for (int i = 0; i < HOT_KEYS * t->nthreads; i++)
+        last_seen[i] = -1;
+
+    pthread_barrier_wait(&start_barrier);
+    for (int i = 0; i < OPS; i++) {
+        int k = rand_r(&t->seed) % HOT_KEYS;
+        int r = rand_r(&t->seed) % 100;
+        snprintf(key, sizeof(key), "hot_%d", k);
+
+        if (r < 60) {
+            len = 0;
+            result = 0;
+            t_get(t->a, key, got, &len, &result);
+            if (result == 'K') {
+                char rkey[32];
+                int wtid, wseq;
+                unsigned long crc;
+                char *p1, *p2, *p3, *p4, *end;
+
+                got[len] = '\0';
+                p1 = strchr(got, '|');
+                p2 = p1 ? strchr(p1 + 1, '|') : NULL;
+                p3 = p2 ? strchr(p2 + 1, '|') : NULL;
+                p4 = p3 ? strchr(p3 + 1, '|') : NULL;
+                if (p4 == NULL || p1 - got >= (int)sizeof(rkey)) {
+                    fail(t->tid, "get %s: malformed value (len %d)", key, len);
+                    continue;
+                }
+                memcpy(rkey, got, p1 - got);
+                rkey[p1 - got] = '\0';
+                wtid = atoi(p1 + 1);
+                wseq = atoi(p2 + 1);
+                crc = strtoul(p4 + 1, &end, 10);
+                if (strcmp(rkey, key) != 0)
+                    fail(t->tid, "get %s: value belongs to key %s", key, rkey);
+                else if (wtid < 0 || wtid >= t->nthreads)
+                    fail(t->tid, "get %s: bad writer tid %d", key, wtid);
+                else if (*end != '\0' ||
+                         crc != crc32(0, (Bytef *)(p3 + 1), p4 - p3 - 1))
+                    fail(t->tid, "get %s: crc mismatch (torn value?)", key);
+                else if (wseq < last_seen[k * t->nthreads + wtid])
+                    fail(t->tid, "get %s: writer %d seq went back %d -> %d", key,
+                         wtid, last_seen[k * t->nthreads + wtid], wseq);
+                else
+                    last_seen[k * t->nthreads + wtid] = wseq;
+            } else if (result != 'X') {
+                fail(t->tid, "get %s: unexpected status %c", key, result);
+            }
+        } else if (r < 90) {
+            int plen = 1 + rand_r(&t->seed) % 3000;
+            randstr_r(&t->seed, payload, plen);
+            len = snprintf(val, sizeof(val), "%s|%d|%d|", key, t->tid, seq[k]);
+            memcpy(val + len, payload, plen);
+            len += plen;
+            len += snprintf(val + len, sizeof(val) - len, "|%lu",
+                            (unsigned long)crc32(0, (Bytef *)payload, plen));
+            result = 0;
+            do_set(t->a, key, val, len, &result, 1);
+            if (result != 'K')
+                fail(t->tid, "set %s: got %c, expected K", key, result);
+            else
+                seq[k]++;
+        } else {
+            result = 0;
+            do_del(t->a, key, &result, 1);
+            if (result != 'K' && result != 'X')
+                fail(t->tid, "del %s: unexpected status %c", key, result);
+        }
+    }
+    free(last_seen);
+    return NULL;
+}
+
+// phase 3: threads fill the table in parallel, main checks the full-table rules
+static void *phase3_thread(void *arg)
+{
+    struct targ *t = arg;
+    char key[32], val[32], result;
+
+    pthread_barrier_wait(&start_barrier);
+    for (int i = t->tid; i < TABLE_MAX; i += t->nthreads) {
+        snprintf(key, sizeof(key), "f_%d", i);
+        snprintf(val, sizeof(val), "fill%d", i);
+        result = 0;
+        do_set(t->a, key, val, strlen(val), &result, 1);
+        if (result != 'K')
+            fail(t->tid, "fill %s: got %c, expected K", key, result);
+    }
+    return NULL;
+}
+
+static void phase3_checks(struct args *a)
+{
+    char key[32], got[VAL_BUF], result;
+    int len;
+
+    for (int i = 0; i < TABLE_MAX; i++) {
+        char want[32];
+        snprintf(key, sizeof(key), "f_%d", i);
+        snprintf(want, sizeof(want), "fill%d", i);
+        len = 0;
+        result = 0;
+        t_get(a, key, got, &len, &result);
+        if (result != 'K' || len != (int)strlen(want) || memcmp(got, want, len) != 0)
+            fail(-1, "read back %s: got status %c len %d", key, result, len);
+    }
+
+    result = 0;
+    do_set(a, "f_extra", "x", 1, &result, 1);
+    if (result != 'X')
+        fail(-1, "set f_extra on full table: got %c, expected X", result);
+
+    result = 0;
+    do_set(a, "f_0", "newval", 6, &result, 1);
+    if (result != 'K')
+        fail(-1, "overwrite f_0 on full table: got %c, expected K", result);
+    len = 0;
+    result = 0;
+    t_get(a, "f_0", got, &len, &result);
+    if (result != 'K' || len != 6 || memcmp(got, "newval", 6) != 0)
+        fail(-1, "read back f_0: got status %c len %d", result, len);
+
+    result = 0;
+    do_del(a, "f_1", &result, 1);
+    if (result != 'K')
+        fail(-1, "del f_1: got %c, expected K", result);
+    result = 0;
+    do_set(a, "f_extra", "x", 1, &result, 1);
+    if (result != 'K')
+        fail(-1, "set f_extra after freeing a slot: got %c, expected K", result);
+
+    result = 0;
+    do_set(a, "f_extra2", "y", 1, &result, 1);
+    if (result != 'X')
+        fail(-1, "set f_extra2 on refilled table: got %c, expected X", result);
+
+    for (int i = 0; i < TABLE_MAX; i++) {
+        snprintf(key, sizeof(key), "f_%d", i);
+        do_del(a, key, NULL, 1);
+    }
+    do_del(a, "f_extra", NULL, 1);
+    do_del(a, "f_extra2", NULL, 1);
+}
+
 /*
  * Exercise 5:
  * Write your own concurrency tests.
@@ -288,6 +593,8 @@ void gen_randval(char *buf) {
  */
 void do_test(struct args *a)
 {
+    // report a dropped connection as a test failure instead of dying on SIGPIPE
+    signal(SIGPIPE, SIG_IGN);
     // below is a simple single-threaded test
     char data[4096];
     int len = 4096;
@@ -305,14 +612,38 @@ void do_test(struct args *a)
     assert (result == 'X');
 
 
-    /* TODO: your code here */
     // fix random seed; easier to reproduce your bugs
     srandom(5600);
 
     int num_threads = a->nthreads;
+    int p1_threads = num_threads;
 
-    printf("TODO: your test here with %d threads\n", num_threads);
+    // phase 1 keys must never hit the table limit
+    if (p1_threads * KEYS_PER_THREAD >= TABLE_MAX) {
+        p1_threads = (TABLE_MAX - 1) / KEYS_PER_THREAD;
+        printf("note: phase 1 limited to %d threads (table size)\n", p1_threads);
+    }
 
+    printf("phase 1: private keys, %d threads\n", p1_threads);
+    run_phase(a, p1_threads, phase1_thread);
+
+    printf("phase 2: shared hot keys, %d threads\n", num_threads);
+    run_phase(a, num_threads, phase2_thread);
+    for (int k = 0; k < HOT_KEYS; k++) {
+        char key[32];
+        snprintf(key, sizeof(key), "hot_%d", k);
+        do_del(a, key, NULL, 1);
+    }
+
+    printf("phase 3: full table, %d threads\n", num_threads);
+    run_phase(a, num_threads, phase3_thread);
+    phase3_checks(a);
+
+    if (fail_count > 0) {
+        printf("TEST FAILED (%d failures)\n", fail_count);
+        exit(1);
+    }
+    printf("TEST PASSED\n");
 }
 
 
